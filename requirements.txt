@@ -1,0 +1,18 @@
+# أساسية
+mss
+pillow
+numpy
+winrt-runtime
+winrt-Windows.Foundation
+winrt-Windows.Foundation.Collections
+winrt-Windows.Globalization
+winrt-Windows.Graphics.Imaging
+winrt-Windows.Media.Ocr
+winrt-Windows.Storage.Streams
+
+# اختيارية: المترجم المحلي (نموذج Argos en→ar على المعالج)
+ctranslate2
+sentencepiece
+
+# اختيارية: Claude بمفتاح API (ai_engine = "claude")
+anthropic

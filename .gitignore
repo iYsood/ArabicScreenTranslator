@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# إعداداتك الشخصية (قد تحتوي مفتاح API ومكان الترجمة) — انسخ config.example.json
+config.json
+*.tmp
+
+# المشغّل المبني محليًا (يُنشأ بـ python make_runtime.py)
+runtime/
+
+# النسخ القديمة والكاش الشخصي
+backup/
+
+# Windows
+Thumbs.db
+desktop.ini

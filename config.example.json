@@ -1,0 +1,13 @@
+{
+  "_help": "ai_engine: auto = اشتراكك عبر Claude Code إذا مثبت | claude_code | claude (مفتاح API) | ollama (يستهلك كرت الشاشة) | off",
+  "ai_engine": "auto",
+  "claude_code_model": "haiku",
+  "google": true,
+  "ai": true,
+  "glass": true,
+  "dim": 35,
+  "font_scale": 100,
+  "show_panel": true,
+  "claude_model": "claude-opus-5-5",
+  "anthropic_api_key": ""
+}
