@@ -56,23 +56,29 @@ static class Net
 /// </summary>
 sealed class TranslationService
 {
-    readonly ConcurrentDictionary<string, string> cache = new();
+    readonly TranslationCache cache = new();
     public ClaudeCodeTranslator Claude { get; } = new();
     public IReadOnlyList<IEngine> Engines { get; }
 
     /// <summary>وصف قصير لآخر ترجمة (يظهر في اللوحة).</summary>
     public string Note { get; private set; } = "";
 
+    /// <summary>كم أخذ كل محرك بآخر ترجمة (للفحص).</summary>
+    public string LastTiming { get; private set; } = "";
+
     public TranslationService()
     {
         Engines = new IEngine[] { new GoogleFreeEngine(), Claude };
     }
 
+    /// <summary>الترجمات المحفوظة فقط (فوري، بدون شبكة). null للي ما انترجم.</summary>
+    public string?[] Cached(IReadOnlyList<string> texts) => texts.Select(cache.Get).ToArray();
+
     public async Task<string?[]> TranslateAsync(IReadOnlyList<string> texts, CancellationToken ct)
     {
-        if (cache.Count > 4000) cache.Clear();
         var todo = texts.Distinct().Where(t => !cache.ContainsKey(t)).ToList();
         var used = new List<string>();
+        var timing = new List<string>();
         Note = "";
 
         foreach (var engine in Engines)
@@ -81,9 +87,11 @@ sealed class TranslationService
             if (missing.Count == 0) break;
             if (!engine.Ready) continue;
             string?[]? r = null;
+            var t0 = System.Diagnostics.Stopwatch.StartNew();
             try { r = await engine.TranslateAsync(missing, ct); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch { /* نكمل على اللي بعده */ }
+            finally { timing.Add($"{engine.Name} {t0.ElapsedMilliseconds}ms"); }
             if (r == null) continue;
             int got = 0;
             for (int i = 0; i < missing.Count && i < r.Length; i++)
@@ -91,13 +99,95 @@ sealed class TranslationService
             if (got > 0 && engine is not GoogleFreeEngine) used.Add(engine.Name);
         }
 
+        LastTiming = string.Join(", ", timing);
         int left = todo.Count(t => !cache.ContainsKey(t));
         if (used.Count > 0) Note = "Google ما رد، فترجمتها عبر " + string.Join(" و", used) + ".";
         if (left > 0)
             Note += Claude.Installed
                 ? $" ما قدرت أترجم {left} نص: Google حاظر مؤقتًا وClaude Code ما رد (تأكد إنك مسجّل دخول)."
                 : $" ما قدرت أترجم {left} نص: Google حاظر مؤقتًا. ثبّت Claude Code عشان يكون بديل (شوف README).";
-        return texts.Select(t => cache.TryGetValue(t, out var v) ? v : null).ToArray();
+        return texts.Select(cache.Get).ToArray();
+    }
+}
+
+/// <summary>
+/// ذاكرة الترجمات: نفس الجملة لو انقرأت بفرق بسيط (OCR غلط بحرف، نقطة زايدة، فيديو ورا النص)
+/// تاخذ نفس الترجمة فورًا بدل طلب جديد. هذا يسرّع ويقلل الطلبات اللي تسبب حظر Google.
+/// </summary>
+sealed class TranslationCache
+{
+    readonly ConcurrentDictionary<string, string> exact = new();
+    readonly LinkedList<(string key, string value)> recent = new();   // للمطابقة التقريبية
+    readonly object gate = new();
+    const int MaxRecent = 300;
+
+    public static string Norm(string s)
+    {
+        var sb = new System.Text.StringBuilder(s.Length);
+        foreach (var ch in s)
+            if (char.IsLetterOrDigit(ch)) sb.Append(char.ToLowerInvariant(ch));
+            else if (sb.Length > 0 && sb[^1] != ' ') sb.Append(' ');
+        return sb.ToString().Trim();
+    }
+
+    public bool ContainsKey(string text) => Get(text) != null;
+
+    public string? this[string text] { set { if (value != null) Set(text, value); } }
+
+    void Set(string text, string value)
+    {
+        var k = Norm(text);
+        if (k.Length == 0) return;
+        if (exact.Count > 5000) exact.Clear();
+        exact[k] = value;
+        lock (gate)
+        {
+            recent.AddFirst((k, value));
+            if (recent.Count > MaxRecent) recent.RemoveLast();
+        }
+    }
+
+    public string? Get(string text)
+    {
+        var k = Norm(text);
+        if (k.Length == 0) return null;
+        if (exact.TryGetValue(k, out var v)) return v;
+        if (k.Length < 8) return null;            // الكلمات القصيرة لازم تطابق بالضبط
+        lock (gate)
+        {
+            foreach (var (rk, rv) in recent)
+            {
+                if (Math.Abs(rk.Length - k.Length) > k.Length / 8 + 1) continue;
+                if (Similar(rk, k))
+                {
+                    exact[k] = rv;
+                    return rv;
+                }
+            }
+        }
+        return null;
+    }
+
+    /// <summary>تشابه ٩٠٪ أو أكثر (مسافة Levenshtein).</summary>
+    static bool Similar(string a, string b)
+    {
+        int maxEdits = Math.Max(1, Math.Max(a.Length, b.Length) / 10);
+        var prev = new int[b.Length + 1];
+        var cur = new int[b.Length + 1];
+        for (int j = 0; j <= b.Length; j++) prev[j] = j;
+        for (int i = 1; i <= a.Length; i++)
+        {
+            cur[0] = i;
+            int rowMin = cur[0];
+            for (int j = 1; j <= b.Length; j++)
+            {
+                cur[j] = Math.Min(Math.Min(cur[j - 1] + 1, prev[j] + 1), prev[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1));
+                rowMin = Math.Min(rowMin, cur[j]);
+            }
+            if (rowMin > maxEdits) return false;      // ما فيه أمل: نوقف بدري
+            (prev, cur) = (cur, prev);
+        }
+        return prev[b.Length] <= maxEdits;
     }
 }
 
@@ -106,6 +196,7 @@ sealed class GoogleFreeEngine : IEngine
 {
     readonly SemaphoreSlim gate = new(4);
     DateTime blockedUntil = DateTime.MinValue;
+    int backoffMinutes;
 
     public string Name => "Google";
     public bool Ready => DateTime.UtcNow >= blockedUntil;
@@ -153,11 +244,15 @@ sealed class GoogleFreeEngine : IEngine
                         "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ar&dt=t", body, ct);
                     if (resp.StatusCode == HttpStatusCode.TooManyRequests)
                     {
-                        blockedUntil = DateTime.UtcNow.AddMinutes(2);     // نرتاح منه ونستخدم البدائل
+                        // نرتاح منه ونستخدم البديل. كل ما رفض مرة ثانية نطوّل الراحة (٢، ٤، ٨… لين ٣٠ دقيقة)
+                        // عشان ما نضيّع وقت المحاولة على كل جملة وهو لسا حاظر
+                        backoffMinutes = Math.Min(30, backoffMinutes == 0 ? 2 : backoffMinutes * 2);
+                        blockedUntil = DateTime.UtcNow.AddMinutes(backoffMinutes);
                         return null;
                     }
                     if (resp.IsSuccessStatusCode)
                     {
+                        backoffMinutes = 0;
                         using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
                         var sb = new System.Text.StringBuilder();
                         foreach (var seg in doc.RootElement[0].EnumerateArray())

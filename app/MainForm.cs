@@ -118,7 +118,24 @@ sealed class MainForm : Form
 
         try { ocr = new OcrService(); }
         catch (Exception ex) { SetStatus(ex.Message); }
-        _ = RefreshEngine();
+        EnginesReady = StartEngines();
+    }
+
+    // للفحص الذاتي (--latency)
+    public event Action<string?[]>? Rendered;
+    public Task EnginesReady { get; }
+    public TranslationService Translator => translator;
+    public void StartLive(Rectangle r)
+    {
+        live.Checked = true;
+        Start(r, false);
+    }
+
+    async Task StartEngines()
+    {
+        await RefreshEngine();
+        // جلسة Claude Code تنفتح من الحين، عشان أول جملة ما تنتظر تشغيلها (~٣ ثواني)
+        if (translator.Claude.State == "جاهز") await Task.Run(translator.Claude.WarmUpAsync);
     }
 
     async Task RefreshEngine()
@@ -275,6 +292,7 @@ sealed class MainForm : Form
     {
         exiting = true;
         cts?.Cancel();
+        translator.Claude.Shutdown();
         tray.Visible = false;
         tray.Dispose();
         Application.Exit();
@@ -356,43 +374,99 @@ sealed class MainForm : Form
         _ = Task.Run(() => Loop(target, c));
     }
 
+    void Render(CancellationTokenSource c, Rectangle target, List<TextBlock> blocks, string?[] tr)
+    {
+        if (IsDisposed) return;
+        BeginInvoke(() =>
+        {
+            if (cts != c) return;
+            overlay.ShowBlocks(target, blocks, tr);
+            Rendered?.Invoke(tr);
+            // بالترجمة المباشرة ما نحجز Esc عشان ما نخرب قوائم الألعاب
+            SetEsc(!continuous);
+        });
+    }
+
+    void Report(List<TextBlock> blocks, string?[] tr, TimeSpan took)
+    {
+        int missing = tr.Count(string.IsNullOrWhiteSpace);
+        var msg = blocks.Count == 0
+            ? "ما لقيت نص إنجليزي هنا."
+            : $"تمت ترجمة {blocks.Count - missing} من {blocks.Count} نص ({took.TotalSeconds:0.0} ث).";
+        if (translator.Note.Length > 0) msg += " " + translator.Note;
+        SetStatus(msg);
+    }
+
     async Task Loop(Rectangle target, CancellationTokenSource c)
     {
         var token = c.Token;
         byte[]? last = null;
+        string shownKey = "";                 // النص اللي ظاهر الحين
+        CancellationTokenSource? pending = null;   // ترجمة شغّالة لنص سابق
+        DateTime retryAt = DateTime.MaxValue;
         int retries = 0;
+        // منطقة صغيرة (ترجمة فيلم) نفحصها كل ربع ثانية؛ الشاشة كاملة أثقل شوي
+        int interval = (long)target.Width * target.Height <= 1_600_000 ? 250 : 450;
         try
         {
             while (!token.IsCancellationRequested)
             {
+                if (DateTime.UtcNow >= retryAt)
+                {
+                    // فيه نص ما انترجم: نعيد بعد شوي حتى لو الشاشة ما تغيّرت
+                    last = null;
+                    shownKey = "";
+                    retryAt = DateTime.MaxValue;
+                }
                 using var shot = ScreenCapture.Grab(target);
                 var thumb = ScreenCapture.Thumb(shot);
                 if (ScreenCapture.Changed(last, thumb))
                 {
                     last = thumb;
                     var sw = System.Diagnostics.Stopwatch.StartNew();
-                    var lines = await ocr!.ReadAsync(shot, target.Location);
-                    var blocks = TextGrouping.Group(lines);
-                    var tr = await translator.TranslateAsync(blocks.Select(b => b.Text).ToList(), token);
-                    if (token.IsCancellationRequested) break;
-                    int missing = tr.Count(t => string.IsNullOrWhiteSpace(t));
-                    Invoke(() =>
+                    var blocks = TextGrouping.Group(await ocr!.ReadAsync(shot, target.Location));
+                    var texts = blocks.Select(b => b.Text).ToList();
+                    var key = string.Join("\n", texts.Select(TranslationCache.Norm));
+
+                    if (!continuous)
                     {
-                        if (cts != c) return;
-                        overlay.ShowBlocks(target, blocks, tr);
-                        // بالترجمة المباشرة ما نحجز Esc عشان ما نخرب قوائم الألعاب
-                        SetEsc(!continuous);
-                    });
-                    var msg = blocks.Count == 0
-                        ? "ما لقيت نص إنجليزي هنا."
-                        : $"تمت ترجمة {blocks.Count - missing} من {blocks.Count} نص ({sw.Elapsed.TotalSeconds:0.0} ث).";
-                    if (translator.Note.Length > 0) msg += " " + translator.Note;
-                    if (missing > 0) msg += " بحاول مرة ثانية للباقي.";
-                    SetStatus(msg);
-                    if (missing > 0 && retries++ < 4) last = null;     // نعيد المحاولة بالدورة الجاية
+                        // ترجمة مرة وحدة: ننتظر النتيجة كاملة
+                        var tr = await translator.TranslateAsync(texts, token);
+                        Render(c, target, blocks, tr);
+                        Report(blocks, tr, sw.Elapsed);
+                        if (tr.Any(string.IsNullOrWhiteSpace) && retries++ < 4) { last = null; await Task.Delay(1500, token); continue; }
+                        break;
+                    }
+
+                    if (key != shownKey)
+                    {
+                        shownKey = key;
+                        // النص تغيّر: نلغي ترجمة النص القديم لو لسا ما خلصت (ما نضيّع وقت على جملة اختفت)
+                        pending?.Cancel();
+                        var mine = pending = CancellationTokenSource.CreateLinkedTokenSource(token);
+
+                        // اللي مترجم من قبل يظهر فورًا
+                        var cached = translator.Cached(texts);
+                        Render(c, target, blocks, cached);
+                        if (cached.Any(string.IsNullOrWhiteSpace))
+                        {
+                            _ = Task.Run(async () =>
+                            {
+                                try
+                                {
+                                    var tr = await translator.TranslateAsync(texts, mine.Token);
+                                    if (mine.IsCancellationRequested) return;
+                                    Render(c, target, blocks, tr);
+                                    Report(blocks, tr, sw.Elapsed);
+                                    if (tr.Any(string.IsNullOrWhiteSpace)) retryAt = DateTime.UtcNow.AddSeconds(2);
+                                }
+                                catch (OperationCanceledException) { }
+                            });
+                        }
+                        else Report(blocks, cached, sw.Elapsed);
+                    }
                 }
-                if (!continuous && last != null) break;
-                await Task.Delay(continuous ? 600 : 1500, token);
+                await Task.Delay(continuous ? interval : 1500, token);
             }
         }
         catch (OperationCanceledException) { }

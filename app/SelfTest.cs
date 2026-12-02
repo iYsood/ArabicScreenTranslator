@@ -15,9 +15,73 @@ static class SelfTest
         "The village elder has been waiting for you since dawn. He says the bridge\n" +
         "was destroyed last night, and nobody knows who did it.";
 
+    /// <summary>يحاكي فيلم: سطر ترجمة يتغير، ونقيس من تغيّره لين تظهر ترجمته بالترجمة المباشرة.</summary>
+    static void RunLatency(string outDir)
+    {
+        string[] lines =
+        {
+            "I told you not to come back here.",
+            "Where is the money, Frank?",
+            "We have to leave before sunrise.",
+            "I told you not to come back here!",      // نفس الأولى بعلامة مختلفة: لازم تكون فورية من الذاكرة
+            "Nobody knows what happened that night.",
+            "Get in the car. Now!",
+        };
+        var report = new StringBuilder();
+        var scr = Screen.PrimaryScreen!.Bounds;
+        var sub = new Form
+        {
+            FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual, TopMost = true,
+            Bounds = new Rectangle(scr.X + scr.Width / 2 - 600, scr.Bottom - 260, 1200, 110), BackColor = Color.Black,
+        };
+        var label = new Label
+        {
+            Dock = DockStyle.Fill, ForeColor = Color.White, TextAlign = ContentAlignment.MiddleCenter,
+            Font = new Font("Segoe UI", 34f, FontStyle.Bold, GraphicsUnit.Pixel), Text = "",
+        };
+        sub.Controls.Add(label);
+        var main = new MainForm(askOnStart: false);
+        _ = main.Handle;
+        var sw = new System.Diagnostics.Stopwatch();
+        TaskCompletionSource? shown = null;
+        main.Rendered += tr => { if (tr.Any(t => !string.IsNullOrWhiteSpace(t))) shown?.TrySetResult(); };
+
+        sub.Shown += async (_, _) =>
+        {
+            try
+            {
+                var w = System.Diagnostics.Stopwatch.StartNew();
+                await main.EnginesReady;
+                report.AppendLine($"engines ready (incl. Claude warm-up) {w.ElapsedMilliseconds}ms");
+                main.StartLive(sub.Bounds);
+                foreach (var text in lines)
+                {
+                    shown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    label.Text = text;
+                    label.Refresh();
+                    sw.Restart();
+                    var done = await Task.WhenAny(shown.Task, Task.Delay(20000));
+                    report.AppendLine(done == shown.Task
+                        ? $"{sw.ElapsedMilliseconds,6} ms  {text}   [{main.Translator.LastTiming}]"
+                        : $"  TIMEOUT  {text}");
+                    await Task.Delay(1200);
+                }
+            }
+            catch (Exception ex) { report.AppendLine("ERROR: " + ex); }
+            File.WriteAllText(Path.Combine(outDir, "latency.txt"), report.ToString(), Encoding.UTF8);
+            main.Quit();
+        };
+        Application.Run(sub);
+    }
+
     public static void Run(string outDir, string[] args)
     {
         Directory.CreateDirectory(outDir);
+        if (args.Contains("--latency"))
+        {
+            RunLatency(outDir);
+            return;
+        }
         if (args.Contains("--start"))     // صورة نافذة الاختيار
         {
             var sc = new StartChoiceForm(true);
