@@ -1,0 +1,409 @@
+namespace ArabicScreenTranslator;
+
+/// <summary>لوحة التحكم + الاختصارات + أيقونة جنب الساعة + تشغيل الترجمة.</summary>
+sealed class MainForm : Form
+{
+    const int HK_FULL = 1, HK_REGION = 2, HK_LAST = 3, HK_LIVE = 4, HK_PANEL = 5, HK_QUIT = 6, HK_ESC = 7;
+
+    static readonly Color Bg = Color.FromArgb(14, 16, 22);
+    static readonly Color Card = Color.FromArgb(28, 32, 48);
+    static readonly Color Fg = Color.FromArgb(238, 240, 246);
+    static readonly Color Muted = Color.FromArgb(138, 146, 168);
+    static readonly Color Green = Color.FromArgb(34, 197, 94);
+
+    readonly OverlayForm overlay = new();
+    readonly TranslationService translator;
+    readonly Settings settings = Settings.Load();
+    readonly NotifyIcon tray;
+    readonly Label status, engine;
+    readonly CheckBox live;
+    readonly Button btnLast;
+    OcrService? ocr;
+
+    CancellationTokenSource? cts;
+    Rectangle area;
+    bool areaIsFull;
+    volatile bool continuous;
+    bool exiting, escRegistered, trayHintShown;
+    bool askOnStart, firstShow = true;
+
+    public MainForm(bool askOnStart = true)
+    {
+        this.askOnStart = askOnStart;
+        translator = new TranslationService();
+        Text = "مترجم الشاشة";
+        RightToLeft = RightToLeft.Yes;
+        RightToLeftLayout = true;
+        FormBorderStyle = FormBorderStyle.FixedSingle;
+        MaximizeBox = false;
+        StartPosition = FormStartPosition.CenterScreen;
+        BackColor = Bg;
+        ForeColor = Fg;
+        Font = new Font("Segoe UI", 10f);
+        AutoSize = true;
+        AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        Icon = MakeIcon();
+
+        var root = new FlowLayoutPanel
+        {
+            FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true,
+            Padding = new Padding(18, 14, 18, 14), BackColor = Bg,
+        };
+        Controls.Add(root);
+
+        root.Controls.Add(new Label
+        {
+            Text = "مترجم الشاشة", Font = new Font("Segoe UI", 16f, FontStyle.Bold), AutoSize = true,
+            ForeColor = Fg, Margin = new Padding(0, 0, 0, 2),
+        });
+        root.Controls.Add(new Label
+        {
+            Text = "يقرأ النص الإنجليزي من الشاشة ويعرض ترجمته بالعربي فوقه بنفس المكان.",
+            AutoSize = true, ForeColor = Muted, MaximumSize = new Size(360, 0), Margin = new Padding(0, 0, 0, 12),
+        });
+
+        root.Controls.Add(MakeButton("ترجمة الشاشة كاملة", "Ctrl+Alt+T", () => TranslateFullScreen(false)));
+        root.Controls.Add(MakeButton("تحديد منطقة وترجمتها", "Ctrl+Alt+R", SelectRegion));
+        root.Controls.Add(btnLast = MakeButton("ترجمة آخر منطقة محددة", "Ctrl+Alt+A", TranslateLastRegion));
+        root.Controls.Add(MakeButton("إخفاء الترجمة", "Esc", ClearAll));
+        btnLast.Enabled = settings.LastRegion != null;
+
+        live = new CheckBox
+        {
+            Text = "ترجمة مباشرة (تتحدث لحالها)",
+            AutoSize = true, ForeColor = Fg, Checked = settings.Continuous,
+            Margin = new Padding(0, 10, 0, 0),
+        };
+        continuous = live.Checked;
+        live.CheckedChanged += (_, _) => OnContinuousChanged();
+        root.Controls.Add(live);
+        root.Controls.Add(new Label
+        {
+            Text = "كل ما تغيّر النص بالشاشة تتحدث الترجمة. بدونها تترجم مرة وحدة.", AutoSize = true, ForeColor = Muted,
+            MaximumSize = new Size(360, 0),
+            Margin = new Padding(0, 0, 0, 6),
+        });
+
+        status = new Label
+        {
+            AutoSize = true, MaximumSize = new Size(360, 0), ForeColor = Muted, Margin = new Padding(0, 6, 0, 8),
+            Text = "جاهز.",
+        };
+        root.Controls.Add(status);
+
+        root.Controls.Add(new Label
+        {
+            Text = "خدمات الترجمة (بالترتيب):", AutoSize = true, ForeColor = Fg, Margin = new Padding(0, 2, 0, 0),
+        });
+        engine = new Label
+        {
+            AutoSize = true, MaximumSize = new Size(360, 0), ForeColor = Muted, Margin = new Padding(0, 0, 0, 6),
+        };
+        root.Controls.Add(engine);
+
+        root.Controls.Add(new Label
+        {
+            AutoSize = true, ForeColor = Muted, MaximumSize = new Size(360, 0),
+            Text = "إيقاف أو تشغيل الترجمة:  Ctrl+Alt+L\nفتح أو إخفاء هذي اللوحة:  Ctrl+Alt+O\nإغلاق البرنامج:  Ctrl+Alt+Q\nإذا سكّرت اللوحة، يكمل البرنامج شغّال جنب الساعة.",
+        });
+
+        var menu = new ContextMenuStrip { RightToLeft = RightToLeft.Yes };
+        menu.Items.Add("فتح اللوحة", null, (_, _) => ShowPanel());
+        menu.Items.Add("ترجمة الشاشة كاملة", null, (_, _) => TranslateFullScreen(false));
+        menu.Items.Add("تحديد منطقة وترجمتها", null, (_, _) => SelectRegion());
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("إغلاق البرنامج", null, (_, _) => Quit());
+        tray = new NotifyIcon { Icon = Icon, Text = "مترجم الشاشة", Visible = true, ContextMenuStrip = menu };
+        tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowPanel(); };
+
+        try { ocr = new OcrService(); }
+        catch (Exception ex) { SetStatus(ex.Message); }
+        _ = RefreshEngine();
+    }
+
+    async Task RefreshEngine()
+    {
+        void Show() => engine.Text = string.Join("\n", translator.Engines.Select(e =>
+            $"• {e.Name}: {e.State}{(e.Ready ? " ✓" : "")}"));
+        Show();
+        await translator.Claude.StatusAsync();
+        if (!IsDisposed) Show();
+    }
+
+    Button MakeButton(string text, string keys, Action onClick)
+    {
+        var b = new Button
+        {
+            Text = $"{text}      {keys}", Width = 360, Height = 42, FlatStyle = FlatStyle.Flat, BackColor = Card,
+            ForeColor = Fg, TextAlign = ContentAlignment.MiddleRight, Margin = new Padding(0, 0, 0, 8),
+            Cursor = Cursors.Hand, Padding = new Padding(8, 0, 8, 0),
+        };
+        b.FlatAppearance.BorderColor = Color.FromArgb(38, 43, 58);
+        b.Click += (_, _) => onClick();
+        return b;
+    }
+
+    static Icon MakeIcon()
+    {
+        using var bmp = new Bitmap(32, 32);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            using var bg = new SolidBrush(Color.FromArgb(37, 99, 235));
+            g.FillEllipse(bg, 0, 0, 31, 31);
+            using var f = new Font("Segoe UI", 17, FontStyle.Bold, GraphicsUnit.Pixel);
+            var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            g.DrawString("ع", f, Brushes.White, new RectangleF(0, -1, 32, 32), fmt);
+        }
+        return Icon.FromHandle(bmp.GetHicon());
+    }
+
+    // ---------------- أول تشغيل: اختيار وش يترجم ----------------
+    protected override void SetVisibleCore(bool value)
+    {
+        if (firstShow && askOnStart)
+        {
+            // اللوحة ما تظهر أول مرة: بدالها نافذة الاختيار
+            firstShow = false;
+            CreateHandle();
+            BeginInvoke(AskStart);
+            value = false;
+        }
+        firstShow = false;
+        base.SetVisibleCore(value);
+    }
+
+    void AskStart()
+    {
+        using var f = new StartChoiceForm(settings.LastRegion != null) { Icon = Icon };
+        var choice = f.ShowDialog() == DialogResult.OK ? f.Choice : StartChoice.None;
+        if (choice == StartChoice.None) { ShowPanel(); return; }
+
+        live.Checked = true;      // الترجمة المباشرة: تتحدث مع أي نص يتغير
+        tray.ShowBalloonTip(3500, "الترجمة المباشرة شغّالة",
+            "إيقاف أو تشغيل: Ctrl+Alt+L  •  اللوحة: Ctrl+Alt+O", ToolTipIcon.Info);
+        trayHintShown = true;
+        switch (choice)
+        {
+            case StartChoice.Full: TranslateFullScreen(false); break;
+            case StartChoice.Region:
+                SelectRegion();
+                if (cts == null) ShowPanel();      // ألغى التحديد
+                break;
+            case StartChoice.Last: TranslateLastRegion(); break;
+        }
+    }
+
+    // ---------------- النافذة والاختصارات ----------------
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        // اللوحة نفسها ما تنقرأ لو كانت فوق النص
+        Native.SetWindowDisplayAffinity(Handle, Native.WDA_EXCLUDEFROMCAPTURE);
+        const uint CA = Native.MOD_CONTROL | Native.MOD_ALT | Native.MOD_NOREPEAT;
+        var failed = new List<string>();
+        void Reg(int id, Keys k, string name)
+        {
+            if (!Native.RegisterHotKey(Handle, id, CA, (uint)k)) failed.Add(name);
+        }
+        Reg(HK_FULL, Keys.T, "Ctrl+Alt+T");
+        Reg(HK_REGION, Keys.R, "Ctrl+Alt+R");
+        Reg(HK_LAST, Keys.A, "Ctrl+Alt+A");
+        Reg(HK_LIVE, Keys.L, "Ctrl+Alt+L");
+        Reg(HK_PANEL, Keys.O, "Ctrl+Alt+O");
+        Reg(HK_QUIT, Keys.Q, "Ctrl+Alt+Q");
+        if (failed.Count > 0)
+            SetStatus("هذي الاختصارات مستخدمة في برنامج ثاني: " + string.Join("، ", failed));
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == Native.WM_HOTKEY)
+        {
+            switch ((int)m.WParam)
+            {
+                case HK_FULL: TranslateFullScreen(true); break;
+                case HK_REGION: SelectRegion(); break;
+                case HK_LAST: TranslateLastRegion(); break;
+                case HK_LIVE: ToggleRunning(); break;
+                case HK_PANEL: if (Visible) Hide(); else ShowPanel(); break;
+                case HK_QUIT: Quit(); break;
+                case HK_ESC: ClearAll(); break;
+            }
+            return;
+        }
+        base.WndProc(ref m);
+    }
+
+    void SetEsc(bool on)
+    {
+        if (on == escRegistered) return;
+        if (on) escRegistered = Native.RegisterHotKey(Handle, HK_ESC, Native.MOD_NOREPEAT, (uint)Keys.Escape);
+        else
+        {
+            Native.UnregisterHotKey(Handle, HK_ESC);
+            escRegistered = false;
+        }
+    }
+
+    void ShowPanel()
+    {
+        Show();
+        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        Activate();
+        _ = RefreshEngine();
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (!exiting && e.CloseReason == CloseReason.UserClosing)
+        {
+            e.Cancel = true;
+            Hide();
+            if (!trayHintShown)
+            {
+                trayHintShown = true;
+                tray.ShowBalloonTip(3000, "مترجم الشاشة", "البرنامج شغّال هنا. Ctrl+Alt+T للترجمة، Ctrl+Alt+O للوحة.", ToolTipIcon.Info);
+            }
+            return;
+        }
+        base.OnFormClosing(e);
+    }
+
+    public void Quit()
+    {
+        exiting = true;
+        cts?.Cancel();
+        tray.Visible = false;
+        tray.Dispose();
+        Application.Exit();
+    }
+
+    void SetStatus(string text)
+    {
+        if (InvokeRequired) { BeginInvoke(() => SetStatus(text)); return; }
+        status.Text = text;
+    }
+
+    // ---------------- الأوامر ----------------
+    void TranslateFullScreen(bool toggle)
+    {
+        if (toggle && overlay.Visible && areaIsFull) { ClearAll(); return; }
+        Start(Screen.FromPoint(Cursor.Position).Bounds, true);
+    }
+
+    void SelectRegion()
+    {
+        Stop();
+        overlay.Hide();
+        using var sel = new RegionSelector();
+        if (sel.ShowDialog() == DialogResult.OK && sel.Result is { } r)
+        {
+            settings.LastRegion = r;
+            settings.Save();
+            btnLast.Enabled = true;
+            Start(r, false);
+        }
+    }
+
+    void TranslateLastRegion()
+    {
+        if (settings.LastRegion is { } r) Start(r, false);
+        else SelectRegion();
+    }
+
+    void OnContinuousChanged()
+    {
+        continuous = live.Checked;
+        settings.Continuous = continuous;
+        settings.Save();
+        if (continuous && overlay.Visible && cts == null) Start(area, areaIsFull);
+        SetStatus(continuous ? "الترجمة المستمرة شغّالة." : "الترجمة المستمرة متوقفة.");
+    }
+
+    /// <summary>Ctrl+Alt+L: إيقاف الترجمة وإخفاؤها، أو تشغيلها من جديد على آخر مكان.</summary>
+    void ToggleRunning()
+    {
+        if (cts != null || overlay.Visible) { ClearAll(); return; }
+        if (!live.Checked) live.Checked = true;
+        if (area.IsEmpty) TranslateFullScreen(false);
+        else Start(area, areaIsFull);
+    }
+
+    void ClearAll()
+    {
+        Stop();
+        overlay.Hide();
+        SetEsc(false);
+        SetStatus("تم إخفاء الترجمة.");
+    }
+
+    void Stop()
+    {
+        cts?.Cancel();
+        cts = null;
+    }
+
+    void Start(Rectangle target, bool full)
+    {
+        if (ocr == null) { ShowPanel(); return; }
+        Stop();
+        area = target;
+        areaIsFull = full;
+        var c = cts = new CancellationTokenSource();
+        SetStatus("أقرأ الشاشة…");
+        _ = Task.Run(() => Loop(target, c));
+    }
+
+    async Task Loop(Rectangle target, CancellationTokenSource c)
+    {
+        var token = c.Token;
+        byte[]? last = null;
+        int retries = 0;
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                using var shot = ScreenCapture.Grab(target);
+                var thumb = ScreenCapture.Thumb(shot);
+                if (ScreenCapture.Changed(last, thumb))
+                {
+                    last = thumb;
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    var lines = await ocr!.ReadAsync(shot, target.Location);
+                    var blocks = TextGrouping.Group(lines);
+                    var tr = await translator.TranslateAsync(blocks.Select(b => b.Text).ToList(), token);
+                    if (token.IsCancellationRequested) break;
+                    int missing = tr.Count(t => string.IsNullOrWhiteSpace(t));
+                    Invoke(() =>
+                    {
+                        if (cts != c) return;
+                        overlay.ShowBlocks(target, blocks, tr);
+                        // بالترجمة المباشرة ما نحجز Esc عشان ما نخرب قوائم الألعاب
+                        SetEsc(!continuous);
+                    });
+                    var msg = blocks.Count == 0
+                        ? "ما لقيت نص إنجليزي هنا."
+                        : $"تمت ترجمة {blocks.Count - missing} من {blocks.Count} نص ({sw.Elapsed.TotalSeconds:0.0} ث).";
+                    if (translator.Note.Length > 0) msg += " " + translator.Note;
+                    if (missing > 0) msg += " بحاول مرة ثانية للباقي.";
+                    SetStatus(msg);
+                    if (missing > 0 && retries++ < 4) last = null;     // نعيد المحاولة بالدورة الجاية
+                }
+                if (!continuous && last != null) break;
+                await Task.Delay(continuous ? 600 : 1500, token);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            SetStatus("خطأ: " + ex.Message);
+        }
+        finally
+        {
+            if (IsHandleCreated && !IsDisposed)
+                BeginInvoke(() => { if (cts == c) cts = null; });
+        }
+    }
+}
