@@ -6,6 +6,7 @@ sealed class Settings
 {
     public bool Continuous { get; set; }
     public int[]? Region { get; set; }          // x, y, w, h لآخر منطقة محددة
+    public EngineChoice Engine { get; set; } = EngineChoice.Local;
 
     static string FilePath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ArabicScreenTranslator", "settings.json");

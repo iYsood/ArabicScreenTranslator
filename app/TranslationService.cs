@@ -50,21 +50,34 @@ static class Net
     }
 }
 
+/// <summary>المحرك اللي يختاره المستخدم.</summary>
+enum EngineChoice { Local, Google, Claude }
+
 /// <summary>
-/// الترجمة على مرحلتين:
-/// ١. فورية: المترجم المحلي (~٠٫٣ ثانية، بدون إنترنت) — تنعرض على طول.
-/// ٢. دقيقة: Google المجاني، وإذا فشل Claude Code — تستبدل المحلية لما توصل.
-/// كل ترجمة تنحفظ، فما ينرسل نفس النص مرتين.
+/// الترجمة بالمحرك المختار (الافتراضي: المترجم المحلي، فوري وبدون إنترنت).
+/// إذا المختار ما رد (Google حاظر، Claude مو مثبت، النموذج لسا ينزل) نستخدم اللي بعده كاحتياط.
+/// كل محرك له ذاكرته، فما ينرسل نفس النص مرتين، ولما تبدّل المحرك تشوف ترجمته هو.
 /// </summary>
 sealed class TranslationService
 {
-    readonly TranslationCache cache = new();        // الترجمات الدقيقة
-    readonly TranslationCache quick = new();        // ترجمات المترجم المحلي
     public ClaudeCodeTranslator Claude { get; } = new();
     public LocalTranslator Local { get; } = new();
-    readonly IEngine[] accurate;
+    readonly GoogleFreeEngine google = new();
+    readonly Dictionary<IEngine, TranslationCache> caches = new();
+
     /// <summary>كل المحركات بالترتيب (للوحة).</summary>
     public IReadOnlyList<IEngine> Engines { get; }
+
+    public EngineChoice Choice { get; set; } = EngineChoice.Local;
+    public IEngine Chosen => Choice switch
+    {
+        EngineChoice.Google => google,
+        EngineChoice.Claude => Claude,
+        _ => Local,
+    };
+
+    /// <summary>المختار أول، وبعده الباقي كاحتياط.</summary>
+    IEnumerable<IEngine> Chain => Engines.Where(e => e != Chosen).Prepend(Chosen);
 
     /// <summary>وصف قصير لآخر ترجمة (يظهر في اللوحة).</summary>
     public string Note { get; private set; } = "";
@@ -74,43 +87,42 @@ sealed class TranslationService
 
     public TranslationService()
     {
-        accurate = new IEngine[] { new GoogleFreeEngine(), Claude };
-        Engines = new IEngine[] { Local, accurate[0], Claude };
+        Engines = new IEngine[] { Local, google, Claude };
+        foreach (var e in Engines) caches[e] = new TranslationCache();
     }
 
-    string? Best(string t) => cache.Get(t) ?? quick.Get(t);
+    public static string Label(EngineChoice c) => c switch
+    {
+        EngineChoice.Google => "Google",
+        EngineChoice.Claude => "Claude Code",
+        _ => "المترجم المحلي",
+    };
 
-    /// <summary>أفضل ترجمة محفوظة (دقيقة، وإلا المحلية). فوري، بدون شبكة.</summary>
+    string? Best(string t)
+    {
+        foreach (var e in Chain)
+            if (caches[e].Get(t) is { } v) return v;
+        return null;
+    }
+
+    /// <summary>الترجمات المحفوظة (المختار أول). فوري، بدون شبكة.</summary>
     public string?[] Cached(IReadOnlyList<string> texts) => texts.Select(Best).ToArray();
 
-    /// <summary>هل كل النصوص لها ترجمة دقيقة؟ (وإلا نطلبها من Google/Claude)</summary>
-    public bool AllAccurate(IReadOnlyList<string> texts) => texts.All(t => cache.ContainsKey(t));
+    /// <summary>هل كل النصوص مترجمة بالمحرك المختار؟</summary>
+    public bool AllDone(IReadOnlyList<string> texts) => texts.All(t => caches[Chosen].ContainsKey(t));
 
-    /// <summary>المرحلة الفورية: المترجم المحلي للي ما له ترجمة أبد.</summary>
-    public async Task<string?[]> FastAsync(IReadOnlyList<string> texts, CancellationToken ct)
-    {
-        var todo = texts.Distinct().Where(t => Best(t) == null).ToList();
-        if (todo.Count > 0 && Local.Ready)
-        {
-            var r = await Local.TranslateAsync(todo, ct);
-            if (r != null)
-                for (int i = 0; i < todo.Count; i++)
-                    if (!string.IsNullOrWhiteSpace(r[i])) quick[todo[i]] = r[i];
-        }
-        return Cached(texts);
-    }
-
-    /// <summary>المرحلة الدقيقة: Google ثم Claude. يرجع الدقيقة، وإلا المحلية.</summary>
+    /// <summary>يترجم بالمختار، وإذا ما رد بالاحتياط. يرجع أفضل ترجمة لكل نص.</summary>
     public async Task<string?[]> TranslateAsync(IReadOnlyList<string> texts, CancellationToken ct)
     {
-        var todo = texts.Distinct().Where(t => !cache.ContainsKey(t)).ToList();
+        var todo = texts.Distinct().Where(t => !caches[Chosen].ContainsKey(t)).ToList();
         var used = new List<string>();
         var timing = new List<string>();
         Note = "";
 
-        foreach (var engine in accurate)
+        foreach (var engine in Chain)
         {
-            var missing = todo.Where(t => !cache.ContainsKey(t)).ToList();
+            // المختار يترجم كل اللي ناقصه؛ الاحتياط بس اللي ما له أي ترجمة أبد
+            var missing = engine == Chosen ? todo : todo.Where(t => Best(t) == null).ToList();
             if (missing.Count == 0) break;
             if (!engine.Ready) continue;
             string?[]? r = null;
@@ -122,19 +134,14 @@ sealed class TranslationService
             if (r == null) continue;
             int got = 0;
             for (int i = 0; i < missing.Count && i < r.Length; i++)
-                if (!string.IsNullOrWhiteSpace(r[i])) { cache[missing[i]] = r[i]!.Trim(); got++; }
-            if (got > 0 && engine is not GoogleFreeEngine) used.Add(engine.Name);
+                if (!string.IsNullOrWhiteSpace(r[i])) { caches[engine][missing[i]] = r[i]!.Trim(); got++; }
+            if (got > 0 && engine != Chosen) used.Add(engine.Name);
         }
 
         LastTiming = string.Join(", ", timing);
-        int left = todo.Count(t => !cache.ContainsKey(t));
-        if (used.Count > 0) Note = "Google ما رد، فحسّنتها عبر " + string.Join(" و", used) + ".";
-        if (left > 0)
-            Note += Local.Ready
-                ? $" {left} نص بترجمة المترجم المحلي بس (Google وClaude ما ردوا)."
-                : Claude.Installed
-                    ? $" ما قدرت أترجم {left} نص: Google حاظر مؤقتًا وClaude Code ما رد."
-                    : $" ما قدرت أترجم {left} نص: Google حاظر مؤقتًا.";
+        int left = texts.Count(t => Best(t) == null);
+        if (used.Count > 0) Note = $"{Chosen.Name} ما رد ({Chosen.State})، فاستخدمت " + string.Join(" و", used) + ".";
+        if (left > 0) Note += $" ما قدرت أترجم {left} نص.";
         return Cached(texts);
     }
 }

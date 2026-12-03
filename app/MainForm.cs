@@ -3,7 +3,7 @@ namespace ArabicScreenTranslator;
 /// <summary>لوحة التحكم + الاختصارات + أيقونة جنب الساعة + تشغيل الترجمة.</summary>
 sealed class MainForm : Form
 {
-    const int HK_FULL = 1, HK_REGION = 2, HK_LAST = 3, HK_LIVE = 4, HK_PANEL = 5, HK_QUIT = 6, HK_ESC = 7;
+    const int HK_FULL = 1, HK_REGION = 2, HK_LAST = 3, HK_LIVE = 4, HK_PANEL = 5, HK_QUIT = 6, HK_ESC = 7, HK_ENGINE = 8;
 
     static readonly Color Bg = Color.FromArgb(14, 16, 22);
     static readonly Color Card = Color.FromArgb(28, 32, 48);
@@ -18,6 +18,8 @@ sealed class MainForm : Form
     readonly Label status, engine;
     readonly CheckBox live;
     readonly Button btnLast;
+    readonly RadioButton[] engineButtons;
+    readonly ToolStripMenuItem[] engineMenu;
     OcrService? ocr;
 
     CancellationTokenSource? cts;
@@ -30,7 +32,7 @@ sealed class MainForm : Form
     public MainForm(bool askOnStart = true)
     {
         this.askOnStart = askOnStart;
-        translator = new TranslationService();
+        translator = new TranslationService { Choice = settings.Engine };
         Text = "مترجم الشاشة";
         RightToLeft = RightToLeft.Yes;
         RightToLeftLayout = true;
@@ -84,6 +86,32 @@ sealed class MainForm : Form
             Margin = new Padding(0, 0, 0, 6),
         });
 
+        root.Controls.Add(new Label
+        {
+            Text = "الترجمة بـ:   (Ctrl+Alt+E للتبديل)", AutoSize = true, ForeColor = Fg, Margin = new Padding(0, 8, 0, 2),
+        });
+        var pick = new FlowLayoutPanel
+        {
+            FlowDirection = FlowDirection.RightToLeft, AutoSize = true, WrapContents = false, Margin = new Padding(0),
+        };
+        engineButtons = Enum.GetValues<EngineChoice>().Select(ch =>
+        {
+            var rb = new RadioButton
+            {
+                Text = TranslationService.Label(ch), AutoSize = true, ForeColor = Fg, Tag = ch,
+                Checked = ch == translator.Choice, Margin = new Padding(0, 0, 14, 0),
+            };
+            rb.CheckedChanged += (_, _) => { if (rb.Checked) SetEngine(ch); };
+            pick.Controls.Add(rb);
+            return rb;
+        }).ToArray();
+        root.Controls.Add(pick);
+        root.Controls.Add(new Label
+        {
+            Text = "المحلي فوري وبدون إنترنت. ترجمة Google أدق، وترجمة Claude Code الأدق بس أبطأ (~٣ ث).",
+            AutoSize = true, ForeColor = Muted, MaximumSize = new Size(360, 0), Margin = new Padding(0, 2, 0, 4),
+        });
+
         status = new Label
         {
             AutoSize = true, MaximumSize = new Size(360, 0), ForeColor = Muted, Margin = new Padding(0, 6, 0, 8),
@@ -93,7 +121,7 @@ sealed class MainForm : Form
 
         root.Controls.Add(new Label
         {
-            Text = "خدمات الترجمة (بالترتيب):", AutoSize = true, ForeColor = Fg, Margin = new Padding(0, 2, 0, 0),
+            Text = "حالة الخدمات:", AutoSize = true, ForeColor = Fg, Margin = new Padding(0, 2, 0, 0),
         });
         engine = new Label
         {
@@ -104,13 +132,22 @@ sealed class MainForm : Form
         root.Controls.Add(new Label
         {
             AutoSize = true, ForeColor = Muted, MaximumSize = new Size(360, 0),
-            Text = "إيقاف أو تشغيل الترجمة:  Ctrl+Alt+L\nفتح أو إخفاء هذي اللوحة:  Ctrl+Alt+O\nإغلاق البرنامج:  Ctrl+Alt+Q\nإذا سكّرت اللوحة، يكمل البرنامج شغّال جنب الساعة.",
+            Text = "إيقاف أو تشغيل الترجمة:  Ctrl+Alt+L\nتبديل خدمة الترجمة:  Ctrl+Alt+E\nفتح أو إخفاء هذي اللوحة:  Ctrl+Alt+O\nإغلاق البرنامج:  Ctrl+Alt+Q\nإذا سكّرت اللوحة، يكمل البرنامج شغّال جنب الساعة.",
         });
 
         var menu = new ContextMenuStrip { RightToLeft = RightToLeft.Yes };
         menu.Items.Add("فتح اللوحة", null, (_, _) => ShowPanel());
         menu.Items.Add("ترجمة الشاشة كاملة", null, (_, _) => TranslateFullScreen(false));
         menu.Items.Add("تحديد منطقة وترجمتها", null, (_, _) => SelectRegion());
+        var engMenu = new ToolStripMenuItem("الترجمة بـ");
+        engineMenu = Enum.GetValues<EngineChoice>().Select(ch =>
+        {
+            var it = new ToolStripMenuItem(TranslationService.Label(ch)) { Checked = ch == translator.Choice };
+            it.Click += (_, _) => SetEngine(ch);
+            engMenu.DropDownItems.Add(it);
+            return it;
+        }).ToArray();
+        menu.Items.Add(engMenu);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("إغلاق البرنامج", null, (_, _) => Quit());
         tray = new NotifyIcon { Icon = Icon, Text = "مترجم الشاشة", Visible = true, ContextMenuStrip = menu };
@@ -238,6 +275,7 @@ sealed class MainForm : Form
         Reg(HK_LIVE, Keys.L, "Ctrl+Alt+L");
         Reg(HK_PANEL, Keys.O, "Ctrl+Alt+O");
         Reg(HK_QUIT, Keys.Q, "Ctrl+Alt+Q");
+        Reg(HK_ENGINE, Keys.E, "Ctrl+Alt+E");
         if (failed.Count > 0)
             SetStatus("هذي الاختصارات مستخدمة في برنامج ثاني: " + string.Join("، ", failed));
     }
@@ -255,6 +293,7 @@ sealed class MainForm : Form
                 case HK_PANEL: if (Visible) Hide(); else ShowPanel(); break;
                 case HK_QUIT: Quit(); break;
                 case HK_ESC: ClearAll(); break;
+                case HK_ENGINE: SetEngine((EngineChoice)(((int)translator.Choice + 1) % 3)); break;
             }
             return;
         }
@@ -339,6 +378,21 @@ sealed class MainForm : Form
         else SelectRegion();
     }
 
+    /// <summary>تبديل المحرك: يحفظه، ويعيد ترجمة اللي على الشاشة فيه على طول.</summary>
+    void SetEngine(EngineChoice ch)
+    {
+        if (translator.Choice == ch) return;
+        translator.Choice = ch;
+        settings.Engine = ch;
+        settings.Save();
+        foreach (var rb in engineButtons) rb.Checked = (EngineChoice)rb.Tag! == ch;
+        for (int i = 0; i < engineMenu.Length; i++) engineMenu[i].Checked = (EngineChoice)i == ch;
+        var label = TranslationService.Label(ch);
+        SetStatus("الترجمة الحين بـ " + label + ".");
+        if (!Visible) tray.ShowBalloonTip(1500, "مترجم الشاشة", "الترجمة الحين بـ " + label, ToolTipIcon.Info);
+        if (cts != null) Start(area, areaIsFull);
+    }
+
     void OnContinuousChanged()
     {
         continuous = live.Checked;
@@ -360,7 +414,7 @@ sealed class MainForm : Form
     void ClearAll()
     {
         Stop();
-        overlay.Hide();
+        overlay.Clear();
         SetEsc(false);
         SetStatus("تم إخفاء الترجمة.");
     }
@@ -438,9 +492,7 @@ sealed class MainForm : Form
 
                     if (!continuous)
                     {
-                        // ترجمة مرة وحدة: المحلية فورًا، وبعدين الدقيقة
-                        var fast = await translator.FastAsync(texts, token);
-                        if (fast.Any(t => !string.IsNullOrWhiteSpace(t))) Render(c, target, blocks, fast);
+                        // ترجمة مرة وحدة
                         var tr = await translator.TranslateAsync(texts, token);
                         Render(c, target, blocks, tr);
                         Report(blocks, tr, sw.Elapsed);
@@ -458,20 +510,12 @@ sealed class MainForm : Form
                         // اللي مترجم من قبل يظهر فورًا
                         var cached = translator.Cached(texts);
                         Render(c, target, blocks, cached);
-                        if (!translator.AllAccurate(texts))
+                        if (!translator.AllDone(texts))
                         {
                             _ = Task.Run(async () =>
                             {
                                 try
                                 {
-                                    // ١. المترجم المحلي: خلال ~٠٫٣ ثانية
-                                    if (cached.Any(string.IsNullOrWhiteSpace))
-                                    {
-                                        var fast = await translator.FastAsync(texts, mine.Token);
-                                        if (mine.IsCancellationRequested) return;
-                                        Render(c, target, blocks, fast);
-                                    }
-                                    // ٢. Google أو Claude: أدق، تستبدل المحلية لما توصل
                                     var tr = await translator.TranslateAsync(texts, mine.Token);
                                     if (mine.IsCancellationRequested) return;
                                     Render(c, target, blocks, tr);

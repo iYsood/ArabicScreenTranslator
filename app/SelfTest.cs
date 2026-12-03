@@ -140,7 +140,18 @@ static class SelfTest
             Text = "Self test", FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual,
             Bounds = new Rectangle(80, 80, 1100, 460), BackColor = Color.FromArgb(30, 34, 44), TopMost = true,
         };
-        form.Controls.Add(new Label
+        if (args.Contains("--subtitle"))      // مثل ترجمة فيلم: سطرين بالوسط على خلفية فاتحة
+        {
+            form.Bounds = new Rectangle(80, 80, 1040, 200);
+            form.BackColor = Color.FromArgb(225, 220, 212);
+            form.Controls.Add(new Label
+            {
+                Text = "In Italian: Yo! Hey, hey! Alex! Come here, come here!\nWell...", Dock = DockStyle.Fill,
+                ForeColor = Color.Black, TextAlign = ContentAlignment.MiddleCenter,
+                Font = new Font("Segoe UI", 30f, FontStyle.Bold, GraphicsUnit.Pixel),
+            });
+        }
+        else form.Controls.Add(new Label
         {
             Text = Sample, Dock = DockStyle.Fill, ForeColor = Color.White, Padding = new Padding(30),
             Font = new Font("Segoe UI", 18f, GraphicsUnit.Pixel),
@@ -153,6 +164,7 @@ static class SelfTest
                 var area = form.Bounds;
                 var ocr = new OcrService();
                 var tr = new TranslationService();
+                await tr.Local.EnsureLoadedAsync();
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 using var shot = ScreenCapture.Grab(area);
                 var lines = await ocr.ReadAsync(shot, area.Location);
@@ -182,10 +194,8 @@ static class SelfTest
                 using (var bmp = new Bitmap(area.Width, area.Height))
                 {
                     using (var g = Graphics.FromImage(bmp)) g.DrawImage(shot, 0, 0);
-                    using var ov = new Bitmap(area.Width, area.Height);
-                    overlay.DrawToBitmap(ov, new Rectangle(0, 0, area.Width, area.Height));
-                    ov.MakeTransparent(Color.FromArgb(255, 0, 255));
-                    using (var g = Graphics.FromImage(bmp)) g.DrawImage(ov, 0, 0);
+                    using var ov = overlay.Snapshot();
+                    if (ov != null) using (var g = Graphics.FromImage(bmp)) g.DrawImage(ov, 0, 0);
                     bmp.Save(Path.Combine(outDir, "overlay.png"));
                 }
 
