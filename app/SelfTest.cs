@@ -77,6 +77,32 @@ static class SelfTest
     public static void Run(string outDir, string[] args)
     {
         Directory.CreateDirectory(outDir);
+        if (args.Contains("--local"))
+        {
+            var rep = new StringBuilder();
+            var lt = new LocalTranslator();
+            var w = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                lt.Load();
+                rep.AppendLine($"load {w.ElapsedMilliseconds}ms state={lt.State}");
+                foreach (var s in new[]
+                {
+                    "I told you not to come back here.", "Where is the money, Frank?",
+                    "We have to leave before sunrise.", "Nobody knows what happened that night.",
+                    "Get in the car. Now!", "Press F to open the door.", "Settings", "Load Game",
+                    "The village elder has been waiting for you since dawn. He says the bridge was destroyed last night.",
+                })
+                {
+                    w.Restart();
+                    var r = lt.Translate(s);
+                    rep.AppendLine($"{w.ElapsedMilliseconds,5}ms  {s}  =>  {r}");
+                }
+            }
+            catch (Exception ex) { rep.AppendLine("ERROR " + ex); }
+            File.WriteAllText(Path.Combine(outDir, "local.txt"), rep.ToString(), Encoding.UTF8);
+            return;
+        }
         if (args.Contains("--latency"))
         {
             RunLatency(outDir);

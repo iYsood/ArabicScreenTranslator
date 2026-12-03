@@ -133,18 +133,26 @@ sealed class MainForm : Form
 
     async Task StartEngines()
     {
+        // المترجم المحلي (فوري): ينزل أول مرة ويتحمّل بالخلفية
+        var local = translator.Local.EnsureLoadedAsync(() =>
+        {
+            if (IsHandleCreated && !IsDisposed) BeginInvoke(ShowEngines);
+        });
         await RefreshEngine();
         // جلسة Claude Code تنفتح من الحين، عشان أول جملة ما تنتظر تشغيلها (~٣ ثواني)
         if (translator.Claude.State == "جاهز") await Task.Run(translator.Claude.WarmUpAsync);
+        await local;
+        if (!IsDisposed) ShowEngines();
     }
+
+    void ShowEngines() => engine.Text = string.Join("\n", translator.Engines.Select(e =>
+        $"• {e.Name}: {e.State}{(e.Ready ? " ✓" : "")}"));
 
     async Task RefreshEngine()
     {
-        void Show() => engine.Text = string.Join("\n", translator.Engines.Select(e =>
-            $"• {e.Name}: {e.State}{(e.Ready ? " ✓" : "")}"));
-        Show();
+        ShowEngines();
         await translator.Claude.StatusAsync();
-        if (!IsDisposed) Show();
+        if (!IsDisposed) ShowEngines();
     }
 
     Button MakeButton(string text, string keys, Action onClick)
@@ -430,7 +438,9 @@ sealed class MainForm : Form
 
                     if (!continuous)
                     {
-                        // ترجمة مرة وحدة: ننتظر النتيجة كاملة
+                        // ترجمة مرة وحدة: المحلية فورًا، وبعدين الدقيقة
+                        var fast = await translator.FastAsync(texts, token);
+                        if (fast.Any(t => !string.IsNullOrWhiteSpace(t))) Render(c, target, blocks, fast);
                         var tr = await translator.TranslateAsync(texts, token);
                         Render(c, target, blocks, tr);
                         Report(blocks, tr, sw.Elapsed);
@@ -448,12 +458,20 @@ sealed class MainForm : Form
                         // اللي مترجم من قبل يظهر فورًا
                         var cached = translator.Cached(texts);
                         Render(c, target, blocks, cached);
-                        if (cached.Any(string.IsNullOrWhiteSpace))
+                        if (!translator.AllAccurate(texts))
                         {
                             _ = Task.Run(async () =>
                             {
                                 try
                                 {
+                                    // ١. المترجم المحلي: خلال ~٠٫٣ ثانية
+                                    if (cached.Any(string.IsNullOrWhiteSpace))
+                                    {
+                                        var fast = await translator.FastAsync(texts, mine.Token);
+                                        if (mine.IsCancellationRequested) return;
+                                        Render(c, target, blocks, fast);
+                                    }
+                                    // ٢. Google أو Claude: أدق، تستبدل المحلية لما توصل
                                     var tr = await translator.TranslateAsync(texts, mine.Token);
                                     if (mine.IsCancellationRequested) return;
                                     Render(c, target, blocks, tr);

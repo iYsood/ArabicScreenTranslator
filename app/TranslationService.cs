@@ -51,13 +51,19 @@ static class Net
 }
 
 /// <summary>
-/// الترجمة: Google المجاني أولًا، وأي نص ما انترجم (حظر أو شبكة) يروح لـ Claude Code باشتراكك.
+/// الترجمة على مرحلتين:
+/// ١. فورية: المترجم المحلي (~٠٫٣ ثانية، بدون إنترنت) — تنعرض على طول.
+/// ٢. دقيقة: Google المجاني، وإذا فشل Claude Code — تستبدل المحلية لما توصل.
 /// كل ترجمة تنحفظ، فما ينرسل نفس النص مرتين.
 /// </summary>
 sealed class TranslationService
 {
-    readonly TranslationCache cache = new();
+    readonly TranslationCache cache = new();        // الترجمات الدقيقة
+    readonly TranslationCache quick = new();        // ترجمات المترجم المحلي
     public ClaudeCodeTranslator Claude { get; } = new();
+    public LocalTranslator Local { get; } = new();
+    readonly IEngine[] accurate;
+    /// <summary>كل المحركات بالترتيب (للوحة).</summary>
     public IReadOnlyList<IEngine> Engines { get; }
 
     /// <summary>وصف قصير لآخر ترجمة (يظهر في اللوحة).</summary>
@@ -68,12 +74,33 @@ sealed class TranslationService
 
     public TranslationService()
     {
-        Engines = new IEngine[] { new GoogleFreeEngine(), Claude };
+        accurate = new IEngine[] { new GoogleFreeEngine(), Claude };
+        Engines = new IEngine[] { Local, accurate[0], Claude };
     }
 
-    /// <summary>الترجمات المحفوظة فقط (فوري، بدون شبكة). null للي ما انترجم.</summary>
-    public string?[] Cached(IReadOnlyList<string> texts) => texts.Select(cache.Get).ToArray();
+    string? Best(string t) => cache.Get(t) ?? quick.Get(t);
 
+    /// <summary>أفضل ترجمة محفوظة (دقيقة، وإلا المحلية). فوري، بدون شبكة.</summary>
+    public string?[] Cached(IReadOnlyList<string> texts) => texts.Select(Best).ToArray();
+
+    /// <summary>هل كل النصوص لها ترجمة دقيقة؟ (وإلا نطلبها من Google/Claude)</summary>
+    public bool AllAccurate(IReadOnlyList<string> texts) => texts.All(t => cache.ContainsKey(t));
+
+    /// <summary>المرحلة الفورية: المترجم المحلي للي ما له ترجمة أبد.</summary>
+    public async Task<string?[]> FastAsync(IReadOnlyList<string> texts, CancellationToken ct)
+    {
+        var todo = texts.Distinct().Where(t => Best(t) == null).ToList();
+        if (todo.Count > 0 && Local.Ready)
+        {
+            var r = await Local.TranslateAsync(todo, ct);
+            if (r != null)
+                for (int i = 0; i < todo.Count; i++)
+                    if (!string.IsNullOrWhiteSpace(r[i])) quick[todo[i]] = r[i];
+        }
+        return Cached(texts);
+    }
+
+    /// <summary>المرحلة الدقيقة: Google ثم Claude. يرجع الدقيقة، وإلا المحلية.</summary>
     public async Task<string?[]> TranslateAsync(IReadOnlyList<string> texts, CancellationToken ct)
     {
         var todo = texts.Distinct().Where(t => !cache.ContainsKey(t)).ToList();
@@ -81,7 +108,7 @@ sealed class TranslationService
         var timing = new List<string>();
         Note = "";
 
-        foreach (var engine in Engines)
+        foreach (var engine in accurate)
         {
             var missing = todo.Where(t => !cache.ContainsKey(t)).ToList();
             if (missing.Count == 0) break;
@@ -101,12 +128,14 @@ sealed class TranslationService
 
         LastTiming = string.Join(", ", timing);
         int left = todo.Count(t => !cache.ContainsKey(t));
-        if (used.Count > 0) Note = "Google ما رد، فترجمتها عبر " + string.Join(" و", used) + ".";
+        if (used.Count > 0) Note = "Google ما رد، فحسّنتها عبر " + string.Join(" و", used) + ".";
         if (left > 0)
-            Note += Claude.Installed
-                ? $" ما قدرت أترجم {left} نص: Google حاظر مؤقتًا وClaude Code ما رد (تأكد إنك مسجّل دخول)."
-                : $" ما قدرت أترجم {left} نص: Google حاظر مؤقتًا. ثبّت Claude Code عشان يكون بديل (شوف README).";
-        return texts.Select(cache.Get).ToArray();
+            Note += Local.Ready
+                ? $" {left} نص بترجمة المترجم المحلي بس (Google وClaude ما ردوا)."
+                : Claude.Installed
+                    ? $" ما قدرت أترجم {left} نص: Google حاظر مؤقتًا وClaude Code ما رد."
+                    : $" ما قدرت أترجم {left} نص: Google حاظر مؤقتًا.";
+        return Cached(texts);
     }
 }
 
