@@ -1,6 +1,8 @@
 # C# build output
 app/bin/
 app/obj/
+launcher/bin/
+launcher/obj/
 dist/
 
 # Windows

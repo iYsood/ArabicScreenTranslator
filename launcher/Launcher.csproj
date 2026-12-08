@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- يُبنى عن طريق build.ps1. يشتغل على .NET Framework 4.8 الموجود أصلًا في ويندوز -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <LangVersion>latest</LangVersion>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AssemblyName>ArabicScreenTranslator</AssemblyName>
+    <RootNamespace>ArabicScreenTranslator.Launcher</RootNamespace>
+    <Product>مترجم الشاشة</Product>
+    <AssemblyTitle>مترجم الشاشة الفوري</AssemblyTitle>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="$(AppExe)" LogicalName="app" />
+    <EmbeddedResource Include="$(RuntimeExe)" LogicalName="runtime" />
+  </ItemGroup>
+
+</Project>

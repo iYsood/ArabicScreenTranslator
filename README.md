@@ -4,24 +4,25 @@
 مكتوب بـ C# (.NET)، ويطلع ملف exe واحد بدون بايثون.
 
 ## التثبيت
-**المتطلبات:**
-- Windows 10 أو 11.
-- [.NET Desktop Runtime 11](https://dotnet.microsoft.com/download).
-- حزمة لغة **English** في ويندوز، عشان OCR يقدر يقرأ النص.
+1. تأكد إنك على Windows 10 (2004 أو أحدث) أو 11، وإن حزمة لغة **English** موجودة في ويندوز عشان OCR يقدر يقرأ النص.
+2. نزّل `ArabicScreenTranslator.exe` من [صفحة الإصدارات](https://github.com/iYsood/ArabicScreenTranslator/releases/latest) وشغّله.
 
-لبناء البرنامج من الكود تحتاج .NET SDK 11:
+إذا **.NET Desktop Runtime 11** مو موجود عندك، يشتغل مثبته الرسمي المرفق لحاله (وافق على نافذة ويندوز)، وبعدها يفتح البرنامج. وإذا كان موجود يفتح البرنامج على طول.
+
+### البناء من الكود
+تحتاج .NET SDK 11:
 
 ```powershell
 git clone https://github.com/iYsood/ArabicScreenTranslator.git
 ```
 ```powershell
-cd ArabicScreenTranslator\app
+cd ArabicScreenTranslator
 ```
 ```powershell
-dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o ..\dist
+powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-بعدها شغّل `dist\ArabicScreenTranslator.exe`.
+السكربت ينزّل مثبت .NET من مايكروسوفت ويتأكد من بصمته، ويطلع لك `dist\release\ArabicScreenTranslator.exe`. ملف التشغيل هذا (`launcher/`) يفك البرنامج في `%LOCALAPPDATA%\ArabicScreenTranslator\app`.
 
 ## الاستخدام
 أول ما تشغّل البرنامج يسألك: **الشاشة كاملة** أو **تحديد منطقة** أو **آخر منطقة حددتها**. بعد ما تختار، تشتغل **الترجمة المباشرة** على طول، وتتحدث لحالها كل ما تغيّر النص.
