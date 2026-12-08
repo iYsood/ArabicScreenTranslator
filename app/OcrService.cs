@@ -32,13 +32,18 @@ sealed class OcrService
                      "Windows OCR غير متوفر. ثبّت حزمة اللغة English من إعدادات ويندوز ← الوقت واللغة.");
     }
 
-    public async Task<List<Line>> ReadAsync(Bitmap shot, Point origin)
+    /// <summary>المناطق الصغيرة نكبّرها: Windows OCR يقرأ الخط الصغير أدق بكثير بعد التكبير.</summary>
+    public static float ScaleFor(Size size)
     {
-        // المناطق الصغيرة نكبّرها: Windows OCR يقرأ الخط الصغير أدق بكثير بعد التكبير
-        int side = Math.Max(shot.Width, shot.Height);
+        int side = Math.Max(size.Width, size.Height);
         float scale = side < 1600 ? Math.Min(3f, 1600f / side) : 1f;
-        scale = Math.Min(scale, OcrEngine.MaxImageDimension / (float)side);
+        return Math.Min(scale, OcrEngine.MaxImageDimension / (float)side);
+    }
 
+    public Task<List<Line>> ReadAsync(Bitmap shot, Point origin) => ReadAsync(shot, origin, ScaleFor(shot.Size));
+
+    public async Task<List<Line>> ReadAsync(Bitmap shot, Point origin, float scale)
+    {
         Bitmap src = shot;
         if (Math.Abs(scale - 1f) > 0.05f)
         {
@@ -87,11 +92,17 @@ sealed class OcrService
         return lines;
     }
 
+    // OCR يقرأ 10 أحيانًا IO أو lO. رقم فيه I أو l أو O نرجعه رقم (O2 وأمثالها تبقى)
+    static readonly Regex Number = new(@"(?<![\w/])(?:[Il]O|(?=[IlO\d]*\d)[Il\d][IlO\d]+)(?![\w/])", RegexOptions.Compiled);
+
+    public static string FixNumbers(string s) =>
+        Number.Replace(s, m => m.Value.Replace('I', '1').Replace('l', '1').Replace('O', '0'));
+
     static Line MakeLine(List<(string t, float x, float y, float w, float h)> words)
     {
         var l = new Line
         {
-            Text = string.Join(" ", words.Select(w => w.t)),
+            Text = FixNumbers(string.Join(" ", words.Select(w => w.t))),
             X0 = words.Min(w => w.x),
             Y0 = words.Min(w => w.y),
             X1 = words.Max(w => w.x + w.w),

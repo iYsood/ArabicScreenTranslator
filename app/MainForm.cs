@@ -159,7 +159,7 @@ sealed class MainForm : Form
     }
 
     // للفحص الذاتي (--latency)
-    public event Action<string?[]>? Rendered;
+    public event Action<IReadOnlyList<(TextBlock block, string text)>>? Rendered;
     public Task EnginesReady { get; }
     public TranslationService Translator => translator;
     public void StartLive(Rectangle r)
@@ -436,100 +436,34 @@ sealed class MainForm : Form
         _ = Task.Run(() => Loop(target, c));
     }
 
-    void Render(CancellationTokenSource c, Rectangle target, List<TextBlock> blocks, string?[] tr)
+    void Render(CancellationTokenSource c, Rectangle target, List<(TextBlock block, string text)> items)
     {
         if (IsDisposed) return;
         BeginInvoke(() =>
         {
             if (cts != c) return;
-            overlay.ShowBlocks(target, blocks, tr);
-            Rendered?.Invoke(tr);
+            overlay.ShowBlocks(target, items);
+            Rendered?.Invoke(items);
             // بالترجمة المباشرة ما نحجز Esc عشان ما نخرب قوائم الألعاب
             SetEsc(!continuous);
         });
     }
 
-    void Report(List<TextBlock> blocks, string?[] tr, TimeSpan took)
+    void Report(int count, int missing, TimeSpan took)
     {
-        int missing = tr.Count(string.IsNullOrWhiteSpace);
-        var msg = blocks.Count == 0
+        var msg = count == 0
             ? "ما لقيت نص إنجليزي هنا."
-            : $"تمت ترجمة {blocks.Count - missing} من {blocks.Count} نص ({took.TotalSeconds:0.0} ث).";
+            : $"تمت ترجمة {count - missing} من {count} نص ({took.TotalSeconds:0.00} ث).";
         if (translator.Note.Length > 0) msg += " " + translator.Note;
         SetStatus(msg);
     }
 
     async Task Loop(Rectangle target, CancellationTokenSource c)
     {
-        var token = c.Token;
-        byte[]? last = null;
-        string shownKey = "";                 // النص اللي ظاهر الحين
-        CancellationTokenSource? pending = null;   // ترجمة شغّالة لنص سابق
-        DateTime retryAt = DateTime.MaxValue;
-        int retries = 0;
-        // منطقة صغيرة (ترجمة فيلم) نفحصها كل ربع ثانية؛ الشاشة كاملة أثقل شوي
-        int interval = (long)target.Width * target.Height <= 1_600_000 ? 250 : 450;
         try
         {
-            while (!token.IsCancellationRequested)
-            {
-                if (DateTime.UtcNow >= retryAt)
-                {
-                    // فيه نص ما انترجم: نعيد بعد شوي حتى لو الشاشة ما تغيّرت
-                    last = null;
-                    shownKey = "";
-                    retryAt = DateTime.MaxValue;
-                }
-                using var shot = ScreenCapture.Grab(target);
-                var thumb = ScreenCapture.Thumb(shot);
-                if (ScreenCapture.Changed(last, thumb))
-                {
-                    last = thumb;
-                    var sw = System.Diagnostics.Stopwatch.StartNew();
-                    var blocks = TextGrouping.Group(await ocr!.ReadAsync(shot, target.Location));
-                    var texts = blocks.Select(b => b.Text).ToList();
-                    var key = string.Join("\n", texts.Select(TranslationCache.Norm));
-
-                    if (!continuous)
-                    {
-                        // ترجمة مرة وحدة
-                        var tr = await translator.TranslateAsync(texts, token);
-                        Render(c, target, blocks, tr);
-                        Report(blocks, tr, sw.Elapsed);
-                        if (tr.Any(string.IsNullOrWhiteSpace) && retries++ < 4) { last = null; await Task.Delay(1500, token); continue; }
-                        break;
-                    }
-
-                    if (key != shownKey)
-                    {
-                        shownKey = key;
-                        // النص تغيّر: نلغي ترجمة النص القديم لو لسا ما خلصت (ما نضيّع وقت على جملة اختفت)
-                        pending?.Cancel();
-                        var mine = pending = CancellationTokenSource.CreateLinkedTokenSource(token);
-
-                        // اللي مترجم من قبل يظهر فورًا
-                        var cached = translator.Cached(texts);
-                        Render(c, target, blocks, cached);
-                        if (!translator.AllDone(texts))
-                        {
-                            _ = Task.Run(async () =>
-                            {
-                                try
-                                {
-                                    var tr = await translator.TranslateAsync(texts, mine.Token);
-                                    if (mine.IsCancellationRequested) return;
-                                    Render(c, target, blocks, tr);
-                                    Report(blocks, tr, sw.Elapsed);
-                                    if (tr.Any(string.IsNullOrWhiteSpace)) retryAt = DateTime.UtcNow.AddSeconds(2);
-                                }
-                                catch (OperationCanceledException) { }
-                            });
-                        }
-                        else Report(blocks, cached, sw.Elapsed);
-                    }
-                }
-                await Task.Delay(continuous ? interval : 1500, token);
-            }
+            if (continuous) await LiveLoop(target, c);
+            if (!continuous) await Once(target, c);
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -540,6 +474,121 @@ sealed class MainForm : Form
         {
             if (IsHandleCreated && !IsDisposed)
                 BeginInvoke(() => { if (cts == c) cts = null; });
+        }
+    }
+
+    /// <summary>ترجمة مرة وحدة.</summary>
+    async Task Once(Rectangle target, CancellationTokenSource c)
+    {
+        for (int retries = 0; ; retries++)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            using var shot = ScreenCapture.Grab(target);
+            var blocks = TextGrouping.Group(await ocr!.ReadAsync(shot, target.Location));
+            var tr = await translator.TranslateAsync(blocks.Select(b => b.Text).ToList(), c.Token);
+            Render(c, target, blocks.Zip(tr).Where(x => !string.IsNullOrWhiteSpace(x.Second)).Select(x => (x.First, x.Second!)).ToList());
+            Report(blocks.Count, tr.Count(string.IsNullOrWhiteSpace), sw.Elapsed);
+            if (!tr.Any(string.IsNullOrWhiteSpace) || retries >= 4) return;
+            await Task.Delay(1500, c.Token);
+        }
+    }
+
+    /// <summary>الترجمة المباشرة: لقطة كل ~٥٠ms، وقراءة الجزء المتغير، وكل نص يظهر أول ما تجهز ترجمته.</summary>
+    async Task LiveLoop(Rectangle target, CancellationTokenSource c)
+    {
+        var token = c.Token;
+        const int interval = 50;
+        using var reader = new LiveReader(ocr!, target);
+        var tracker = new TextTracker();          // نقفل عليه: الترجمات توصل من خيوط ثانية
+        var shown = new List<(TextBlock block, string text)>();
+
+        // يُستدعى داخل القفل
+        void Refresh()
+        {
+            var now = tracker.Visible(DateTime.UtcNow);
+            if (token.IsCancellationRequested || now.SequenceEqual(shown)) return;
+            shown = now;
+            Render(c, target, now);
+        }
+
+        async Task Translate(List<Track> batch, List<string> texts, CancellationTokenSource work)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var tr = new string?[texts.Count];
+            try { tr = await translator.TranslateAsync(texts, work.Token); }
+            catch (OperationCanceledException) { }
+            catch { /* نعيد المحاولة بعد شوي */ }
+            lock (tracker)
+            {
+                for (int i = 0; i < batch.Count; i++)
+                {
+                    if (batch[i].Work != work) continue;       // النص اختفى أو لسا ينكتب
+                    batch[i].Work = null;
+                    if (!work.IsCancellationRequested) tracker.Done(batch[i], texts[i], tr[i], DateTime.UtcNow);
+                }
+                work.Dispose();
+                Refresh();
+                if (!token.IsCancellationRequested)
+                    Report(tracker.Tracks.Count, tracker.Tracks.Count(t => t.Shown == null), sw.Elapsed);
+            }
+        }
+
+        void Launch(List<Track> batch)
+        {
+            var work = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var texts = batch.Select(t => t.Text).ToList();
+            foreach (var t in batch) t.Work = work;
+            _ = Task.Run(() => Translate(batch, texts, work));
+        }
+
+        try
+        {
+            while (continuous)
+            {
+                token.ThrowIfCancellationRequested();
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var dirty = reader.Capture();
+                bool reread;
+                lock (tracker)
+                {
+                    tracker.Confirm(dirty);
+                    reread = tracker.NeedsReread;
+                }
+                long captured = sw.ElapsedMilliseconds;
+                if (!dirty.IsEmpty || reread || reader.FullDue)
+                {
+                    var blocks = await reader.ReadAsync(reread ? Rectangle.Empty : dirty);
+                    lock (tracker) tracker.Update(blocks, DateTime.UtcNow);
+                }
+                lock (tracker)
+                {
+                    // المحلي مجاني وسريع فنبدأ على طول. Google وClaude ننتظر تأكيد القراءة عشان ما نكثر الطلبات.
+                    // اللي مترجم من قبل ياخذ ترجمته من الذاكرة على طول
+                    bool eager = translator.Choice == EngineChoice.Local && translator.Local.Ready;
+                    var todo = new List<Track>();
+                    foreach (var t in tracker.Pending(DateTime.UtcNow))
+                    {
+                        var one = new[] { t.Text };
+                        if (translator.Cached(one)[0] is { } v)
+                        {
+                            if (translator.AllDone(one)) { tracker.Done(t, t.Text, v, DateTime.UtcNow); continue; }
+                            if (t.Shown == null) TextTracker.Show(t, v, "", t.Text);      // من خدمة ثانية، لين يرد المختار
+                        }
+                        if (eager || t.Confirmed) todo.Add(t);
+                    }
+                    // المحلي: كل نص لحاله ويظهر أول ما يجهز. Google وClaude: طلب واحد للكل
+                    if (eager) foreach (var t in todo) Launch(new List<Track> { t });
+                    else if (todo.Count > 0) Launch(todo);
+                    Refresh();
+                }
+                // لو الشاشة تتغير باستمرار (فيديو) نرتاح نص وقت القراءة عشان ما نشغل المعالج كامل
+                long ocrMs = sw.ElapsedMilliseconds - captured;
+                await Task.Delay((int)Math.Max(Math.Max(5, interval - sw.ElapsedMilliseconds), ocrMs / 2), token);
+            }
+        }
+        finally
+        {
+            lock (tracker) tracker.Clear();
         }
     }
 }

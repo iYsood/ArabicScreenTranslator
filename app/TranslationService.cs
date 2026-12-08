@@ -89,6 +89,7 @@ sealed class TranslationService
     {
         Engines = new IEngine[] { Local, google, Claude };
         foreach (var e in Engines) caches[e] = new TranslationCache();
+        TextMatch.Knows = Local.Knows;
     }
 
     public static string Label(EngineChoice c) => c switch
@@ -107,6 +108,12 @@ sealed class TranslationService
 
     /// <summary>الترجمات المحفوظة (المختار أول). فوري، بدون شبكة.</summary>
     public string?[] Cached(IReadOnlyList<string> texts) => texts.Select(Best).ToArray();
+
+    /// <summary>يفضّي الذاكرة (للفحص).</summary>
+    public void ForgetAll()
+    {
+        foreach (var e in Engines) caches[e] = new TranslationCache();
+    }
 
     /// <summary>هل كل النصوص مترجمة بالمحرك المختار؟</summary>
     public bool AllDone(IReadOnlyList<string> texts) => texts.All(t => caches[Chosen].ContainsKey(t));
@@ -147,7 +154,7 @@ sealed class TranslationService
 }
 
 /// <summary>
-/// ذاكرة الترجمات: نفس الجملة لو انقرأت بفرق بسيط (OCR غلط بحرف، نقطة زايدة، فيديو ورا النص)
+/// ذاكرة الترجمات: نفس الجملة لو انقرأت بغلطة OCR أو نقطة زايدة (شوف <see cref="TextMatch.Same"/>)
 /// تاخذ نفس الترجمة فورًا بدل طلب جديد. هذا يسرّع ويقلل الطلبات اللي تسبب حظر Google.
 /// </summary>
 sealed class TranslationCache
@@ -157,22 +164,13 @@ sealed class TranslationCache
     readonly object gate = new();
     const int MaxRecent = 300;
 
-    public static string Norm(string s)
-    {
-        var sb = new System.Text.StringBuilder(s.Length);
-        foreach (var ch in s)
-            if (char.IsLetterOrDigit(ch)) sb.Append(char.ToLowerInvariant(ch));
-            else if (sb.Length > 0 && sb[^1] != ' ') sb.Append(' ');
-        return sb.ToString().Trim();
-    }
-
     public bool ContainsKey(string text) => Get(text) != null;
 
     public string? this[string text] { set { if (value != null) Set(text, value); } }
 
     void Set(string text, string value)
     {
-        var k = Norm(text);
+        var k = TextMatch.Norm(text);
         if (k.Length == 0) return;
         if (exact.Count > 5000) exact.Clear();
         exact[k] = value;
@@ -185,45 +183,15 @@ sealed class TranslationCache
 
     public string? Get(string text)
     {
-        var k = Norm(text);
+        var k = TextMatch.Norm(text);
         if (k.Length == 0) return null;
         if (exact.TryGetValue(k, out var v)) return v;
-        if (k.Length < 8) return null;            // الكلمات القصيرة لازم تطابق بالضبط
         lock (gate)
         {
             foreach (var (rk, rv) in recent)
-            {
-                if (Math.Abs(rk.Length - k.Length) > k.Length / 8 + 1) continue;
-                if (Similar(rk, k))
-                {
-                    exact[k] = rv;
-                    return rv;
-                }
-            }
+                if (TextMatch.Same(rk, k)) return rv;
         }
         return null;
-    }
-
-    /// <summary>تشابه ٩٠٪ أو أكثر (مسافة Levenshtein).</summary>
-    static bool Similar(string a, string b)
-    {
-        int maxEdits = Math.Max(1, Math.Max(a.Length, b.Length) / 10);
-        var prev = new int[b.Length + 1];
-        var cur = new int[b.Length + 1];
-        for (int j = 0; j <= b.Length; j++) prev[j] = j;
-        for (int i = 1; i <= a.Length; i++)
-        {
-            cur[0] = i;
-            int rowMin = cur[0];
-            for (int j = 1; j <= b.Length; j++)
-            {
-                cur[j] = Math.Min(Math.Min(cur[j - 1] + 1, prev[j] + 1), prev[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1));
-                rowMin = Math.Min(rowMin, cur[j]);
-            }
-            if (rowMin > maxEdits) return false;      // ما فيه أمل: نوقف بدري
-            (prev, cur) = (cur, prev);
-        }
-        return prev[b.Length] <= maxEdits;
     }
 }
 

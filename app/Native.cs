@@ -1,4 +1,3 @@
-using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 
@@ -30,35 +29,5 @@ static class ScreenCapture
         using var g = Graphics.FromImage(bmp);
         g.CopyFromScreen(area.Location, Point.Empty, area.Size, CopyPixelOperation.SourceCopy);
         return bmp;
-    }
-
-    /// <summary>صورة رمادية مصغّرة للمقارنة: هل تغيّر شي بالشاشة؟</summary>
-    public static byte[] Thumb(Bitmap src)
-    {
-        const int W = 160, H = 90;
-        using var small = new Bitmap(W, H, PixelFormat.Format32bppArgb);
-        using (var g = Graphics.FromImage(small))
-        {
-            g.InterpolationMode = InterpolationMode.Bilinear;
-            g.DrawImage(src, new Rectangle(0, 0, W, H));
-        }
-        var data = small.LockBits(new Rectangle(0, 0, W, H), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-        var raw = new byte[data.Stride * H];
-        Marshal.Copy(data.Scan0, raw, 0, raw.Length);
-        small.UnlockBits(data);
-        var t = new byte[W * H];
-        for (int y = 0; y < H; y++)
-            for (int x = 0; x < W; x++)
-                t[y * W + x] = raw[y * data.Stride + x * 4 + 1];   // القناة الخضراء تكفي
-        return t;
-    }
-
-    public static bool Changed(byte[]? a, byte[] b)
-    {
-        if (a == null || a.Length != b.Length) return true;
-        int diff = 0;
-        for (int i = 0; i < a.Length; i++)
-            if (Math.Abs(a[i] - b[i]) > 18 && ++diff >= 3) return true;
-        return false;
     }
 }

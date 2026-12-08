@@ -12,7 +12,7 @@
     <RootNamespace>ArabicScreenTranslator</RootNamespace>
     <Product>مترجم الشاشة</Product>
     <AssemblyTitle>مترجم الشاشة الفوري</AssemblyTitle>
-    <Version>4.1.0</Version>
+    <Version>4.2.0</Version>
     <!-- مكتبات ONNX Runtime الأصلية تنضم داخل الـ exe (ملف واحد) -->
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
   </PropertyGroup>

@@ -10,7 +10,7 @@ namespace ArabicScreenTranslator;
 /// - المقاس ثابت على النص الأصلي: الخط يصغر عشان يناسب الصندوق بدل ما الصندوق يكبر ويغطي اللي حوله.
 /// - نصين فوق بعض = ترجمتين فوق بعض، كل وحدة بمكان نصها.
 /// - النص المتوسّط (مثل ترجمة الأفلام) يتوسّط، والباقي يمين.
-/// - تظهر وتختفي بتلاشي ناعم، وما ترمش لو القراءة فاتت النص لحظة.
+/// - تظهر وتختفي بتلاشي سريع.
 /// الماوس يعدّي من خلالها، وما تنقرأ بلقطات الشاشة.
 /// </summary>
 sealed class OverlayForm : Form
@@ -19,14 +19,15 @@ sealed class OverlayForm : Form
 
     static readonly Color BoxColor = Color.FromArgb(255, 14, 16, 22);
     static readonly Color EdgeColor = Color.FromArgb(40, 255, 255, 255);
-    const int FadeInMs = 110, FadeOutMs = 170, HoldMs = 220;
+    const int FadeInMs = 40, FadeOutMs = 60;
 
     readonly Dictionary<int, Font> fonts = new();
     readonly System.Windows.Forms.Timer anim = new() { Interval = 15 };
-    readonly System.Windows.Forms.Timer hold = new();
     readonly Graphics measure = Graphics.FromImage(new Bitmap(1, 1));
     Bitmap? frame;
-    Rectangle frameArea;
+    Rectangle frameArea;                   // مستطيل الصناديق بس، مو المنطقة كاملة: أخف بكثير على الشاشة الكاملة
+    Rectangle fullArea;
+    Dictionary<(TextBlock, string), Item> arranged = new();
     float alpha, target;
     DateTime lastTick;
 
@@ -39,7 +40,6 @@ sealed class OverlayForm : Form
         AutoScaleMode = AutoScaleMode.None;
         measure.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
         anim.Tick += (_, _) => Step();
-        hold.Tick += (_, _) => { hold.Stop(); FadeTo(0); };
     }
 
     protected override bool ShowWithoutActivation => true;
@@ -90,14 +90,17 @@ sealed class OverlayForm : Form
     }
 
     /// <summary>يرتّب الصناديق: كل ترجمة بمكان نصها ومقاسه.</summary>
-    List<Item> Arrange(Rectangle area, IReadOnlyList<TextBlock> blocks, IReadOnlyList<string?> translations)
+    List<Item> Arrange(Rectangle area, IReadOnlyList<(TextBlock block, string text)> blocks)
     {
         var list = new List<Item>();
-        for (int i = 0; i < blocks.Count; i++)
+        var next = new Dictionary<(TextBlock, string), Item>();
+        foreach (var (b, text) in blocks)
         {
-            var text = translations[i];
-            if (string.IsNullOrWhiteSpace(text)) continue;
-            var b = blocks[i];
+            if (area == fullArea && arranged.TryGetValue((b, text), out var same))      // ما تغيّر
+            {
+                list.Add(next[(b, text)] = same);
+                continue;
+            }
             float lh = Math.Max(10, b.LineHeight);
             float padX = Math.Max(5, lh * 0.25f), padY = Math.Max(3, lh * 0.14f);
             var r = new RectangleF(b.Box.X - area.X - padX, b.Box.Y - area.Y - padY,
@@ -133,16 +136,20 @@ sealed class OverlayForm : Form
             if (r.X < 0) r.X = 0;
             if (r.Right > area.Width) r.X = Math.Max(0, area.Width - r.Width);
             if (r.Bottom > area.Height) r.Y = Math.Max(0, area.Height - r.Height);
-            list.Add(new Item(r, text, font, center));
+            list.Add(next[(b, text)] = new Item(r, text, font, center));
         }
+        arranged = next;
+        fullArea = area;
         return list;
     }
 
-    Bitmap Draw(Rectangle area, List<Item> items)
+    /// <param name="area">الجزء المرسوم، بالنسبة للمنطقة.</param>
+    static Bitmap Draw(Rectangle area, List<Item> items)
     {
         var bmp = new Bitmap(Math.Max(1, area.Width), Math.Max(1, area.Height), PixelFormat.Format32bppArgb);
         using var g = Graphics.FromImage(bmp);
         g.Clear(Color.Transparent);
+        g.TranslateTransform(-area.X, -area.Y);
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
         using var fill = new SolidBrush(BoxColor);
@@ -175,22 +182,21 @@ sealed class OverlayForm : Form
     }
 
     /// <summary>يعرض الترجمات. يرجع كم صندوق انعرض.</summary>
-    public int ShowBlocks(Rectangle area, IReadOnlyList<TextBlock> blocks, IReadOnlyList<string?> translations)
+    public int ShowBlocks(Rectangle area, IReadOnlyList<(TextBlock block, string text)> blocks)
     {
-        var items = Arrange(area, blocks, translations);
+        var items = Arrange(area, blocks);
         if (items.Count == 0)
         {
-            // ما فيه شي: نخلي الموجود لحظة (لو القراءة فاتت النص فريم واحد ما ترمش)، وبعدين يتلاشى
-            if (Visible && target > 0 && !hold.Enabled) { hold.Interval = HoldMs; hold.Start(); }
+            Clear();
             return 0;
         }
-        hold.Stop();
+        var part = Rectangle.Inflate(Rectangle.Ceiling(items.Select(i => i.Box).Aggregate(RectangleF.Union)), 2, 2);
         var old = frame;
-        frame = Draw(area, items);
-        frameArea = area;
+        frame = Draw(part, items);
+        frameArea = part with { X = area.X + part.X, Y = area.Y + part.Y };
         old?.Dispose();
-        if (Bounds != area) Bounds = area;
-        if (!Visible) { alpha = 0; Show(); }
+        // المكان والمقاس يتغيرون مع الرسم بنفس اللحظة (UpdateLayeredWindow)، فما تظهر الترجمة القديمة بمكان الجديدة
+        if (!Visible) { alpha = 0; Bounds = frameArea; Show(); }
         Push();
         FadeTo(1);
         return items.Count;
@@ -199,12 +205,18 @@ sealed class OverlayForm : Form
     /// <summary>يخفيها بتلاشي.</summary>
     public void Clear()
     {
-        hold.Stop();
         if (Visible) FadeTo(0);
     }
 
     /// <summary>صورة الطبقة الحالية (للفحص الذاتي).</summary>
-    public Bitmap? Snapshot() => frame == null ? null : new Bitmap(frame);
+    public Bitmap? Snapshot()
+    {
+        if (frame == null) return null;
+        var bmp = new Bitmap(fullArea.Width, fullArea.Height);
+        using var g = Graphics.FromImage(bmp);
+        g.DrawImageUnscaled(frame, frameArea.X - fullArea.X, frameArea.Y - fullArea.Y);
+        return bmp;
+    }
 
     void FadeTo(float a)
     {
@@ -267,7 +279,7 @@ sealed class OverlayForm : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { anim.Dispose(); hold.Dispose(); frame?.Dispose(); measure.Dispose(); }
+        if (disposing) { anim.Dispose(); frame?.Dispose(); measure.Dispose(); }
         base.Dispose(disposing);
     }
 
